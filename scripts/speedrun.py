@@ -3,13 +3,16 @@ The speedrun's training script (SPEEDRUN.md): trains nanochat's GPT from scratch
 --wall-secs seconds of wall time from start to exit, and writes the model, as ONNX, to
 --out/model.onnx, which the harness scores by its bits per byte on held-out text.
 
-Trimmed from scripts/base_train.py: one process on the CPU, no evaluation, no checkpoints, no
-logging service; the schedules follow the time spent rather than a number of steps, as
+Trimmed from scripts/base_train.py: one process on the CPU, no evaluation, no checkpoints to resume
+from, no logging service; the schedules follow the time spent rather than a number of steps, as
 karpathy/autoresearch's do. With --checkpoints, it writes a snapshot of the model at each tenth of
 its training time, which the harness scores for the learning curves (SPEEDRUN.md); each snapshot, and
-the model, records the tokens it trained on. Run from the repository's root:
+the model, records the tokens it trained on. With --metrics, it logs each step to train.jsonl there,
+a line of JSON: the step, the milliseconds since the start, the tokens trained, the step's loss and
+the learning rate's multiplier, which the harness draws as training curves. Run from the
+repository's root:
 
-    NANOCHAT_BASE_DIR=/opt/nanochat python -m scripts.speedrun --wall-secs 120 --out OUT [--checkpoints DIR]
+    NANOCHAT_BASE_DIR=/opt/nanochat python -m scripts.speedrun --wall-secs 120 --out OUT [--checkpoints DIR] [--metrics DIR]
 
 Editable: everything here is the agents' to change, within SPEEDRUN.md's rules.
 """
@@ -20,6 +23,7 @@ START = time.time()  # the budget runs from here (and the interpreter's start, a
 
 import argparse  # noqa: E402
 import gc  # noqa: E402
+import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import sys  # noqa: E402
@@ -105,6 +109,7 @@ def main():
     parser.add_argument("--wall-secs", type=float, required=True, help="the budget, start to exit")
     parser.add_argument("--out", required=True, help="the directory model.onnx goes in")
     parser.add_argument("--checkpoints", help="the directory snapshots go in, as <ms since the start>.onnx")
+    parser.add_argument("--metrics", help="the directory train.jsonl goes in, a line of JSON for each step")
     args = parser.parse_args()
     deadline = START + args.wall_secs - RESERVE_SECS
 
@@ -152,6 +157,7 @@ def main():
     if train_secs <= 0:
         raise SystemExit(f"no time left to train: {train_secs:.1f} s")
     say(f"training for {train_secs:.1f} s")
+    log = open(os.path.join(args.metrics, "train.jsonl"), "a", buffering=1) if args.metrics else None
     step = 0
     smooth_loss = 0.0
     snapped = 0
@@ -179,8 +185,12 @@ def main():
             x, y, _ = next(loader)
         optimizer.step()
         model.zero_grad(set_to_none=True)
-        smooth_loss = 0.9 * smooth_loss + 0.1 * loss.item()
+        step_loss = loss.item()
+        smooth_loss = 0.9 * smooth_loss + 0.1 * step_loss
         step += 1
+        if log is not None:
+            ms = int((time.time() - START) * 1000)
+            log.write(json.dumps({"step": step, "ms": ms, "tokens": step * TOTAL_BATCH, "loss": step_loss, "lrm": lrm}) + "\n")
         if step == 1:
             gc.collect()
             gc.freeze()
@@ -189,6 +199,8 @@ def main():
             elapsed = time.time() - train_start
             say(f"step {step} | {100 * progress:.0f}% | loss {smooth_loss / (1 - 0.9**step):.4f} | lrm {lrm:.2f} | {step * TOTAL_BATCH / elapsed:,.0f} tok/s")
 
+    if log is not None:
+        log.close()
     elapsed = time.time() - train_start
     say(f"trained {step} steps, {step * TOTAL_BATCH:,} tokens in {elapsed:.1f} s, loss {smooth_loss / (1 - 0.9**max(step, 1)):.4f}")
     size = export(model, os.path.join(args.out, "model.onnx"), step * TOTAL_BATCH)

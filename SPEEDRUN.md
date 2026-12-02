@@ -8,7 +8,7 @@ that no run ever sees: lower is better.
 
 Each round runs, from the repository's root,
 
-    python -m scripts.speedrun --wall-secs L --out $OUTPUTS
+    python -m scripts.speedrun --wall-secs L --out $OUTPUTS --checkpoints $CHECKPOINTS --metrics $METRICS
 
 with `L` from `autoresearch.toml`, on 8 vCPUs and no GPU, with no network, from a fresh process:
 nothing survives from one round to the next. The budget is the round's whole wall time, from the
@@ -16,6 +16,7 @@ process's start to its exit: Python's start, imports, data loading, training and
 over `L` seconds fails the experiment. The root's script stops training early enough to export.
 
 The round writes exactly one file, `$OUTPUTS/model.onnx`: the trained model, which the harness scores.
+It may also write snapshots of its model and a log of its training, below.
 
 ## The model's contract
 
@@ -66,6 +67,24 @@ only where it ended.
   are not the metric, and don't count toward a node's value.
 - **Their cost:** writing them takes the round's own time, within its budget, the same for every
   round of either side.
+
+## The training log
+
+A round may log its training to the directory `--metrics` names, `$METRICS`, a fresh one of its own:
+the root's script appends a line of JSON to `$METRICS/train.jsonl` at each optimizer step,
+`{"step": 1, "ms": 31840, "tokens": 4096, "loss": 9.01, "lrm": 0.02}`: the step, the milliseconds
+since the process started, the tokens trained, the step's training loss in nats per token, and the
+learning rate's multiplier.
+
+- **Optional:** a round that logs nothing is scored as any other, and its training curves are empty.
+- **What you see:** the harness keeps the first measured round's log and draws its loss as two more
+  curves, `train_loss_time` against the seconds since the round's start and `train_loss_tokens`
+  against the tokens trained, each point the mean of a run of consecutive steps, at most 64 points.
+  It skips a line that isn't a step past the one before, by its step, its time and its tokens, with
+  a finite loss. The training loss is the round's own report, on the data it trains on: it shows
+  how fast training went, not how well the model predicts held-out text, which the curves of bits
+  per byte show. It is not the metric, and doesn't count toward a node's value.
+- **Its cost:** a line a step, within the round's budget.
 
 ## What may change
 

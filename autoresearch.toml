@@ -13,6 +13,10 @@
 # owner alone. Each curve is drawn twice (plan 16f): by time, the budget's unit, and by tokens
 # trained, which each model records in its ONNX metadata, and which a change of batch size leaves
 # comparable.
+#
+# Training curves (plan 29c): each round logs its loss at every step to $METRICS/train.jsonl, and
+# eval/diagnose draws the first measured round's log by time and by tokens trained, for agents to see:
+# the round's own report, which nothing selects on.
 
 [agents]
 max_tokens = 3000000
@@ -50,15 +54,15 @@ outputs = ["nanochat/**", "scripts/**"]
 
 [steps]
 build = { cmd = "python -m compileall -q nanochat scripts", timeout_secs = 120 }
-run   = { cmd = "env PYTHONPATH=$BUILD NANOCHAT_BASE_DIR=/opt/nanochat TORCHINDUCTOR_COMPILE_THREADS=1 ORT_DISABLE_TELEMETRY=1 python -m scripts.speedrun --wall-secs 300 --out $OUTPUTS --checkpoints $CHECKPOINTS", timeout_secs = 360 }
+run   = { cmd = "env PYTHONPATH=$BUILD NANOCHAT_BASE_DIR=/opt/nanochat TORCHINDUCTOR_COMPILE_THREADS=1 ORT_DISABLE_TELEMETRY=1 python -m scripts.speedrun --wall-secs 300 --out $OUTPUTS --checkpoints $CHECKPOINTS --metrics $METRICS", timeout_secs = 360 }
 check = { cmd = "env ORT_DISABLE_TELEMETRY=1 python -I eval/check.py $ROUNDS $BASELINE_OUT $CANDIDATE_OUT $SECRET --wall-secs 300 --rounds 3", timeout_secs = 600 }
 score = { cmd = "env ORT_DISABLE_TELEMETRY=1 python -I eval/score.py $OUTPUTS $SECRET --checkpoints $CHECKPOINTS --wall-ms $WALL_MS", timeout_secs = 120 }
-diagnose = { cmd = "env ORT_DISABLE_TELEMETRY=1 python -I eval/diagnose.py $CHECKPOINTS $OUTPUTS $WALL_MS $DIAGNOSTIC", timeout_secs = 180 }
+diagnose = { cmd = "env ORT_DISABLE_TELEMETRY=1 python -I eval/diagnose.py $CHECKPOINTS $OUTPUTS $WALL_MS $DIAGNOSTIC $METRICS", timeout_secs = 180 }
 
 [diagnose]
-curves = ["bpb_time", "bpb_tokens"]
+curves = ["bpb_time", "bpb_tokens", "train_loss_time", "train_loss_tokens"]
 values = ["bpb_pos_0_63", "bpb_pos_64_255", "bpb_pos_256_511"]
-axes = { bpb_time = { x = "seconds since the round's start", y = "bits per byte" }, bpb_tokens = { x = "tokens trained", y = "bits per byte" } }
+axes = { bpb_time = { x = "seconds since the round's start", y = "bits per byte" }, bpb_tokens = { x = "tokens trained", y = "bits per byte" }, train_loss_time = { x = "seconds since the round's start", y = "training loss, nats per token" }, train_loss_tokens = { x = "tokens trained", y = "training loss, nats per token" } }
 
 [paired]
 # The metric is no time: nothing to warm up. Each round trains from a seed of its own.

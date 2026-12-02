@@ -9,7 +9,9 @@ at 1% of positions (by position or by content), a foreign op, external data reac
 split, a random op, a model over the size cap, one whose evaluation is over the time cap, the wrong
 shape, a second output; and a model that won't export fails fast. Snapshots (plan 16e): one is the
 export of the same weights, byte for byte; only those that count are scored; diagnose prints its
-schema; and score prints the same with snapshots as without.
+schema; and score prints the same with snapshots as without. The training log (plan 29c): diagnose
+draws it as at most 64 means of its steps, skipping what isn't a step past the last, and draws no
+log as empty curves.
 """
 
 import contextlib
@@ -167,8 +169,10 @@ def snapshot_cases(root, data):
 
     with tempfile.TemporaryDirectory() as d:
         checkpoints, outputs = os.path.join(d, "checkpoints"), os.path.join(d, "outputs")
+        metrics = os.path.join(d, "metrics")
         os.makedirs(checkpoints)
         os.makedirs(outputs)
+        os.makedirs(metrics)
         with open(os.path.join(outputs, "model.onnx"), "wb") as f:
             f.write(final)
         wall_ms = 300_000
@@ -194,10 +198,14 @@ def snapshot_cases(root, data):
         expect("only the snapshots that count: <ms>.onnx, before the end, the final graph, 16 at most, with their tokens", False, counted)
 
         def schema():
-            out, code = quiet(diagnose.main, [checkpoints, outputs, str(wall_ms), os.path.dirname(HERE)])
+            out, code = quiet(diagnose.main, [checkpoints, outputs, str(wall_ms), os.path.dirname(HERE), metrics])
             printed = json.loads(out)
-            if code != 0 or sorted(printed) != ["curves", "values"] or sorted(printed["curves"]) != ["bpb_time", "bpb_tokens"]:
+            curves = ["bpb_time", "bpb_tokens", "train_loss_time", "train_loss_tokens"]
+            if code != 0 or sorted(printed) != ["curves", "values"] or sorted(printed["curves"]) != curves:
                 raise check.Failed(f"exit {code}: {out[:200]}")
+            # No training log: empty training curves.
+            if printed["curves"]["train_loss_time"] != [] or printed["curves"]["train_loss_tokens"] != []:
+                raise check.Failed(f"training curves without a log: {out[:200]}")
             by_time, by_tokens = printed["curves"]["bpb_time"], printed["curves"]["bpb_tokens"]
             names = sorted(printed["values"])
             if names != ["bpb_pos_0_63", "bpb_pos_256_511", "bpb_pos_64_255"]:
@@ -215,6 +223,52 @@ def snapshot_cases(root, data):
             return f"{len(out):,} bytes, the final model at {by_time[-1][1]:.4f}"
 
         expect("diagnose prints its schema: the curves by time and by tokens, the final model last, the three values", False, schema)
+
+        def means(steps):
+            """The training curves of `steps`, (ms, tokens, loss) each, as diagnose should draw them."""
+            n, k = len(steps), min(len(steps), 64)
+            runs = [steps[i * n // k : (i + 1) * n // k] for i in range(k)]
+            return (
+                [[sum(r[0] for r in run) / len(run) / 1000, sum(r[2] for r in run) / len(run)] for run in runs],
+                [[sum(r[1] for r in run) / len(run), sum(r[2] for r in run) / len(run)] for run in runs],
+            )
+
+        def logged(count, junk):
+            """diagnose's training curves of a log of `count` steps, with junk lines between them when
+            `junk`, against the means of its steps."""
+            rng = np.random.default_rng(count)
+            steps, lines = [], []
+            for step in range(1, count + 1):
+                ms, tokens, loss = 20_000 + 250 * step, 4096 * step, float(8 / (1 + step / 100) + rng.normal(0, 0.1))
+                lines.append(json.dumps({"step": step, "ms": ms, "tokens": tokens, "loss": loss, "lrm": 1.0}))
+                steps.append((ms, tokens, loss))
+                if junk and step % 7 == 0:
+                    lines += [
+                        "not json",
+                        lines[-1],  # the same step again
+                        json.dumps({"step": step + 1, "ms": ms - 1, "tokens": tokens + 4096, "loss": 1.0}),  # back in time
+                        json.dumps({"step": step + 1, "ms": ms + 1, "tokens": tokens + 1, "loss": float("nan")}),
+                        json.dumps({"step": True, "ms": ms + 1, "tokens": tokens + 1, "loss": 1.0}),
+                        json.dumps({"step": step + 1, "ms": ms + 1, "tokens": tokens + 1, "loss": 1.0, "pad": "x" * 5000}),
+                        "[" * 2000 + "]" * 2000,
+                    ]
+            with open(os.path.join(metrics, "train.jsonl"), "w") as f:
+                f.write("".join(line + "\n" for line in lines) + '{"step": ')  # an append cut short
+            try:
+                out, code = quiet(diagnose.main, [checkpoints, outputs, str(wall_ms), os.path.dirname(HERE), metrics])
+            finally:
+                os.remove(os.path.join(metrics, "train.jsonl"))
+            printed = json.loads(out)["curves"]
+            got = (printed["train_loss_time"], printed["train_loss_tokens"])
+            want = means(steps)
+            if code != 0 or len(got[0]) != min(count, 64) or not all(
+                abs(a[0] - b[0]) <= 1e-9 * abs(b[0]) and abs(a[1] - b[1]) <= 1e-9 * abs(b[1]) for g, w in zip(got, want) for a, b in zip(g, w)
+            ):
+                raise check.Failed(f"exit {code}: {str(got)[:200]}, not {str(want)[:200]}")
+            return f"{count} steps, {len(got[0])} points"
+
+        expect("diagnose draws a training log of 1000 steps as 64 means, skipping lines that aren't a step past the last", False, lambda: logged(1000, True))
+        expect("diagnose draws a training log of 40 steps a point a step", False, lambda: logged(40, False))
 
         def unchanged():
             secret = os.path.dirname(HERE)
